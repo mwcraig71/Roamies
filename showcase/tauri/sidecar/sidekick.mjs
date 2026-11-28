@@ -1972,13 +1972,19 @@ function setLogin(on) { login.asked = true; send({ type: 'login_item', on }); }
 // The app checks the signed feed and installs (Rust: update()); this side decides what to say and offers the menu item.
 // page: this copy can't replace itself (Linux, installed from a .deb or .rpm), so "install" opens the download page.
 const update = { available: null, told: null, manual: false, installing: false, checking: false, result: null, page: false, done: null };
+// Fork (mwcraig71/Roamies): in-app updates are off (the app side refuses too: UPDATES_DISABLED in main.rs).
+const UPDATES_OFF = true;
 function checkUpdates(manual = false) {
+  if (UPDATES_OFF) {
+    if (manual) { update.result = { ok: false, error: 'Updates are turned off in this build. Rebuild from source to update.' }; panel(); say('Updates are turned off in this build of Roamies. Rebuild it from source to update.', 'happy'); }
+    return;
+  }
   update.manual = manual;
   if (manual) { update.checking = true; update.result = null; panel(); }
   send({ type: 'update', install: false });
 }
 function installUpdate() {
-  if (update.installing) return;
+  if (UPDATES_OFF || update.installing) return;
   update.installing = true; menu();
   send({ type: 'update', install: true });
 }

@@ -1729,7 +1729,17 @@ fn login_item(app: &AppHandle, set: Option<bool>) {
 
 /// Checks the signed update feed (latest.json on the newest GitHub release). With `install`, downloads,
 /// verifies the signature, swaps the app in place and restarts. Progress goes to the sidecar as update_status.
+/// Fork (mwcraig71/Roamies): in-app updates are off, so this build is never replaced by the upstream release.
+/// The check never runs and nothing is fetched; the sidecar is told "off". Set to false (and restore the updater
+/// plugin and its config) only with a feed and signing key of your own.
+const UPDATES_DISABLED: bool = true;
+
 fn update(app: &AppHandle, install: bool) {
+    if UPDATES_DISABLED {
+        let _ = install;
+        to_sidecar(app, &json!({ "type": "update_status", "state": "off" }));
+        return;
+    }
     use tauri_plugin_updater::UpdaterExt;
     let app = app.clone();
     // Linux: only an AppImage can swap itself in place. A copy from a .deb or .rpm is told about the new version
@@ -1937,7 +1947,7 @@ fn main() {
             let app2 = app.clone();
             let _ = app.run_on_main_thread(move || second_launch(&app2, &args));
         }))
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        // Fork: no updater plugin (see UPDATES_DISABLED).
         .manage(Sidecar(Mutex::new(None)))
         .manage(Roster(Mutex::new(vec!["sidekick".into()])))
         .manage(Voice(Mutex::new(None), AtomicUsize::new(0)))
