@@ -3,6 +3,7 @@
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import nodePath from 'node:path';
+import { fileURLToPath } from 'node:url';
 // Rules work on forward-slash paths everywhere, so a Windows path (C:\Users\ken\.ssh) meets the same checks.
 const path = nodePath.posix;
 const slash = (p) => String(p ?? '').replace(/\\/g, '/');
@@ -367,6 +368,10 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
   const s0 = String(cmd ?? '').trim();
   const s = unrollLoop(s0) ?? s0;
   if (!s) return verdict(BLOCK, 'That command is empty.');
+  // hyprctl can rewrite the compositor's binds and run commands, so it is refused wherever it appears in the line
+  // (inside $(...), with quotes or a path in front too). Window changes belong to the window tools, which check the
+  // target and keep the user in the loop.
+  if (/(^|[\s;&|()"'`])(?:[^\s"'`;&|()]*\/)?hyprctl(?=$|[\s;&|()"'`])/.test(s)) return verdict(BLOCK, 'Use the window tools for windows and workspaces; hyprctl would skip their checks.');
   if (/:\s*\(\s*\)\s*\{.*:\s*\|\s*:.*\}/.test(s)) return verdict(BLOCK, 'That is a fork bomb.');
   if (/\b(curl|wget|fetch)\b[^|;&]*\|\s*(sudo\s+)?(ba|z|da|k|fi)?sh\b/.test(s) || /\bbase64\s+(-d|--decode|-D)\b[^|]*\|\s*(ba|z)?sh\b/.test(s)) return verdict(BLOCK, 'Downloading a script and running it straight away skips every check.');
   const parts = splitCommand(s);
@@ -400,7 +405,7 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
 
 // ---------- opening things and fetching pages ----------
 
-const RUNNABLE = /\.(app|command|sh|bash|zsh|tool|terminal|scpt|scptd|applescript|workflow|action|pkg|mpkg|dmg|jar|py|rb|pl|js|mjs|exe|bat|cmd|ps1|shortcut|mobileconfig|kext|plugin|prefPane|saver|desktop|appimage|deb|rpm|run|flatpakref|flatpak|snap)\/?$/i;
+const RUNNABLE = /\.(app|command|sh|bash|zsh|tool|terminal|scpt|scptd|applescript|workflow|action|pkg|mpkg|dmg|jar|py|rb|pl|js|mjs|exe|bat|cmd|ps1|shortcut|mobileconfig|kext|plugin|prefPane|saver|desktop|appimage|deb|rpm|run|flatpakref|flatpak|snap|msi|msix|appx|appxbundle|vbs|vbe|wsf|wsh|hta|scr|cpl|lnk|reg|msc|pif|jse|psm1|fileloc|webloc|inetloc)\/?$/i;
 // Where installed apps live: opening one there just starts it. Linux lists them as .desktop files.
 const APP_DIRS = ['/Applications/', '/System/Applications/', '/System/Library/CoreServices/', '/usr/share/applications/', '/usr/local/share/applications/', '/var/lib/flatpak/exports/share/applications/', '/var/lib/snapd/desktop/applications/'];
 
@@ -470,10 +475,18 @@ export async function checkFetch(url, { lookup = dns.lookup } = {}) {
 }
 
 /** A link the user clicked in a reply: opened in their browser, so web and mail links only (no file:, apps or scripts). */
-export function checkLink(url) {
+export function checkLink(url, { home = null, executable = false } = {}) {
   let u;
   try { u = new URL(String(url)); } catch { return verdict(BLOCK, "That isn't a valid link."); }
   if (u.protocol === 'mailto:') return verdict(SAFE);
+  // A file on this computer, clicked in a reply (#200): only where the caller says whose home it is, and by the open
+  // tool's rules (documents and folders, never a script, installer or app).
+  if (u.protocol === 'file:' && home) {
+    if (u.host && u.host !== 'localhost') return verdict(BLOCK, 'Links to files on other computers are blocked.');
+    let p;
+    try { p = fileURLToPath(u); } catch { return verdict(BLOCK, "That isn't a valid file link."); }
+    return checkOpen(p, home, { executable });
+  }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return verdict(BLOCK, 'Only web and email links open from a reply.');
   if (u.username || u.password) return verdict(BLOCK, 'Links with passwords in them are blocked.');
   return verdict(SAFE);
@@ -562,7 +575,7 @@ export function checkMcpServer({ name, command, args = [], url } = {}) {
 }
 
 // Verbs that act on the world: a tool named like this always asks, whatever the server says about it.
-const MCP_RISKY = /(?:^|_)(send|delete|remove|destroy|erase|wipe|drop|purge|truncate|pay|purchase|buy|charge|transfer|withdraw|refund|publish|post|tweet|reply|forward|invite|share|cancel|revoke|unsubscribe|deploy|kill|terminate)(?:_|$)/;
+const MCP_RISKY = /(?:^|_)(send|delete|remove|destroy|erase|wipe|drop|purge|truncate|pay|purchase|buy|charge|transfer|withdraw|refund|publish|post|tweet|reply|forward|invite|share|cancel|revoke|unsubscribe|deploy|kill|terminate|lock|unlock|arm|disarm)(?:_|$)/;
 const snake = (s) => String(s ?? '').replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[^a-z0-9]+/gi, '_').toLowerCase();
 
 /** A call to a connected server's tool: { name, annotations }. A read-only tool (readOnlyHint, not destructive, not

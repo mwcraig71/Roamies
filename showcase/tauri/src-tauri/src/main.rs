@@ -33,6 +33,18 @@ use voice::{init_hotkeys, set_esc, set_hotkey, start_voice, stop_voice, to_voice
 static GENERATION: AtomicUsize = AtomicUsize::new(0);
 /// The overlay window the sidekick lives in. It moves to whichever screen the cursor is on.
 static SIDEKICK_OVERLAY: Mutex<Option<String>> = Mutex::new(None);
+
+/// Wayland: the GTK layer-shell overlay host's stdin (its stdout is read on a thread).
+#[cfg(target_os = "linux")]
+static LINUX_OVERLAY: Mutex<Option<ChildStdin>> = Mutex::new(None);
+/// The host process itself, so Quit can stop it and the screen watch can reap it.
+#[cfg(target_os = "linux")]
+static HOST_CHILD: Mutex<Option<Child>> = Mutex::new(None);
+/// How many times the host has been started in this run. After a few failures, fall back to the Tauri overlay.
+#[cfg(target_os = "linux")]
+static HOST_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_os = "linux")]
+static HOST_DISABLED: AtomicBool = AtomicBool::new(false);
 /// The setup guide is open: voice events go to it (for the "try it" test) instead of the agent.
 static ONBOARDING: AtomicBool = AtomicBool::new(false);
 const ONBOARDING_LABEL: &str = "onboarding";
@@ -104,6 +116,18 @@ fn to_overlays(app: &AppHandle, msg: &Value) {
     }
     if shows_answer(msg) {
         to_voice(app, &json!({ "cmd": "handoff" }));
+    }
+    // Wayland: the overlay is a separate GTK layer-shell host, bridged over stdin/stdout.
+    #[cfg(target_os = "linux")]
+    {
+        let mut host = LINUX_OVERLAY.lock().unwrap();
+        if let Some(stdin) = host.as_mut() {
+            let line = json!({ "type": "host", "msg": msg });
+            if writeln!(stdin, "{line}").is_ok() && stdin.flush().is_ok() {
+                return;
+            }
+            *host = None; // the host is gone: fall through to the Tauri overlays
+        }
     }
     let js = format!("window.__roamieHost&&__roamieHost({msg})");
     for (label, w) in app.webview_windows() {
@@ -742,6 +766,31 @@ fn tray_image() -> tauri::image::Image<'static> {
 // Wide enough for the sidebar beside a page as roomy as the old one-column panel.
 const PANEL_W: f64 = 560.0;
 const PANEL_H: f64 = 560.0;
+// How much bigger the page draws than its screen's scale (Windows' text size or a zoom; #215), and the icon it
+// last opened from, so a new size is placed the same way.
+static PANEL_ZOOM: Mutex<f64> = Mutex::new(1.0);
+static PANEL_FROM: Mutex<Option<tauri::Rect>> = Mutex::new(None);
+
+/// The panel page's devicePixelRatio: sized from it, the window holds the 560 by 560 page however big it draws.
+#[tauri::command]
+fn panel_scale(app: AppHandle, dpr: f64) {
+    let Some(w) = app.get_webview_window(PANEL_LABEL) else { return };
+    let Ok(screen) = w.scale_factor() else { return };
+    let zoom = panel_zoom(dpr, screen);
+    let changed = (std::mem::replace(&mut *PANEL_ZOOM.lock().unwrap(), zoom) - zoom).abs() > 0.01;
+    if changed && w.is_visible().unwrap_or(false) {
+        let rect = *PANEL_FROM.lock().unwrap();
+        PANEL_FROM_BOTTOM.store(place_panel(&app, &w, rect), Ordering::SeqCst);
+    }
+}
+
+fn panel_zoom(dpr: f64, screen: f64) -> f64 {
+    if !dpr.is_finite() || !screen.is_finite() || dpr <= 0.0 || screen <= 0.0 {
+        return 1.0;
+    }
+    // Never smaller: where the page's ratio is rounded (WebKitGTK's whole numbers) the window keeps its size.
+    (dpr / screen).clamp(1.0, 3.0)
+}
 
 /// Plays the panel's close animation, then hides it (unless it was opened again meanwhile). why: what closed it,
 /// for the log (blur, icon, esc, panel).
@@ -833,6 +882,7 @@ fn show_panel(app: &AppHandle, rect: Option<tauri::Rect>, toggle: bool) {
         }
     };
     let rect = rect.or_else(|| app.tray_by_id("roamies").and_then(|t| t.rect().ok().flatten()));
+    *PANEL_FROM.lock().unwrap() = rect;
     PANEL_FROM_BOTTOM.store(place_panel(app, &w, rect), Ordering::SeqCst);
     PANEL_GEN.fetch_add(1, Ordering::SeqCst);
     PANEL_CLOSING.store(false, Ordering::SeqCst);
@@ -864,8 +914,9 @@ fn place_panel(app: &AppHandle, w: &WebviewWindow, rect: Option<tauri::Rect>) ->
     let (ax, ay, aw, ah) = (wa.position.x as f64, wa.position.y as f64, wa.size.width as f64, wa.size.height as f64);
     let gap = 6.0 * s;
     let margin = 8.0 * s;
-    let h = (PANEL_H * s).min(ah - 2.0 * margin);
-    let pw = PANEL_W * s;
+    let zoom = *PANEL_ZOOM.lock().unwrap();
+    let h = (PANEL_H * s * zoom).min(ah - 2.0 * margin);
+    let pw = (PANEL_W * s * zoom).min(aw - 2.0 * margin);
     set_panel_size(w, pw, h, s);
     let (cx, y, above) = match icon {
         Some((x, y, iw, ih)) if y + ih / 2.0 < ay + ah / 2.0 => (x + iw / 2.0, (y + ih).max(ay) + gap, false),
@@ -1085,6 +1136,11 @@ fn follow_cursor(app: &AppHandle) {
 fn move_sidekick_to(app: &AppHandle, x: f64, y: f64) {
     let Some(label) = SIDEKICK_OVERLAY.lock().unwrap().clone() else { return };
     let Some(w) = app.get_webview_window(&label) else { return };
+    // The Wayland host owns its own surface; a Tauri overlay only exists after a fallback.
+    #[cfg(target_os = "linux")]
+    if LINUX_OVERLAY.lock().unwrap().is_some() {
+        return;
+    }
     let Ok(Some(mon)) = app.monitor_from_point(x, y) else { return };
     if let Ok(Some(now)) = w.current_monitor() {
         if now.position() == mon.position() && now.size() == mon.size() {
@@ -1122,7 +1178,159 @@ fn fix_overlay_size(w: &WebviewWindow, size: tauri::PhysicalSize<u32>) {
     let _ = w.set_max_size(Some(size));
 }
 
+/// Wayland: whether the GTK host can run here. It asks the host itself, because layer-shell support depends on
+/// the compositor (GNOME and some others have none), not on the session type alone.
+#[cfg(target_os = "linux")]
+fn overlay_host_supported(host: &std::path::Path) -> bool {
+    use std::sync::mpsc;
+    let (tx, rx) = mpsc::channel();
+    let host = host.to_path_buf();
+    std::thread::spawn(move || {
+        let ok = Command::new(&host)
+            .arg("--supported")
+            .env("GDK_BACKEND", "wayland")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let _ = tx.send(ok);
+    });
+    // A host that hangs must not hang the app at launch.
+    rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
+}
+
+/// Wayland: run the GTK layer-shell overlay host and bridge it to the sidecar. Returns whether it is running;
+/// false means build_overlays should build the ordinary Tauri overlays instead.
+#[cfg(target_os = "linux")]
+fn spawn_overlay_host(app: &AppHandle) -> tauri::Result<bool> {
+    if LINUX_OVERLAY.lock().unwrap().is_some() {
+        return Ok(true);
+    }
+    if HOST_DISABLED.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    // A host that crashes at startup must not respawn forever: after a few tries, keep the Tauri overlay.
+    let attempt = HOST_ATTEMPTS.fetch_add(1, Ordering::SeqCst) + 1;
+    if attempt > 3 {
+        eprintln!("overlay: the host failed {attempt} times, using the ordinary overlay");
+        HOST_DISABLED.store(true, Ordering::SeqCst);
+        return Ok(false);
+    }
+    let exe = std::env::current_exe()?;
+    let dir = exe.parent().map(PathBuf::from).unwrap_or_default();
+    let host = dir.join("roamies-overlay");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(v) = std::env::var_os("ROAMIES_DIST") {
+        candidates.push(PathBuf::from(v));
+    }
+    candidates.push(dir.join("../../../dist"));
+    candidates.push(dir.join("dist"));
+    if let Ok(resource) = app.path().resource_dir() {
+        candidates.push(resource.join("dist"));
+    }
+    let Some(dist) = candidates.into_iter().find(|p| p.is_dir()) else {
+        eprintln!("overlay: no dist directory found, using the ordinary overlay");
+        HOST_DISABLED.store(true, Ordering::SeqCst);
+        return Ok(false);
+    };
+    if !host.is_file() {
+        eprintln!("overlay: host binary not found at {}, using the ordinary overlay", host.display());
+        HOST_DISABLED.store(true, Ordering::SeqCst);
+        return Ok(false);
+    }
+    if !overlay_host_supported(&host) {
+        eprintln!("overlay: this compositor has no layer-shell support, using the ordinary overlay");
+        HOST_DISABLED.store(true, Ordering::SeqCst);
+        return Ok(false);
+    }
+    eprintln!("overlay: dist {}", dist.display());
+    // A previous host may have exited without being reaped yet; drop it before starting another.
+    if let Some(mut old) = HOST_CHILD.lock().unwrap().take() {
+        let _ = old.kill();
+        let _ = old.wait();
+    }
+    let mut child = match Command::new(&host)
+        .arg("--dist")
+        .arg(&dist)
+        .env("GDK_BACKEND", "wayland")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("overlay: couldn't start the host: {e}, using the ordinary overlay");
+            HOST_DISABLED.store(true, Ordering::SeqCst);
+            return Ok(false);
+        }
+    };
+    *LINUX_OVERLAY.lock().unwrap() = child.stdin.take();
+    let out = child.stdout.take();
+    *HOST_CHILD.lock().unwrap() = Some(child);
+    if let Some(out) = out {
+        let app2 = app.clone();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                match serde_json::from_str::<serde_json::Value>(&line) {
+                    Ok(v) if v.get("type").and_then(|t| t.as_str()) == Some("sidecar_send") => {
+                        if let Some(msg) = v.get("msg") {
+                            to_sidecar(&app2, msg);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => eprintln!("[overlay] {line}"),
+                }
+            }
+            *LINUX_OVERLAY.lock().unwrap() = None;
+            if !sidecar::QUITTING.load(Ordering::SeqCst) {
+                eprintln!("overlay: host exited");
+            }
+        });
+    }
+    Ok(true)
+}
+
+/// Stop the host on Quit or Exit, so it cannot outlive the app and leave a ghost overlay.
+#[cfg(target_os = "linux")]
+fn stop_overlay_host() {
+    if let Some(mut stdin) = LINUX_OVERLAY.lock().unwrap().take() {
+        let _ = writeln!(stdin, "{{\"type\":\"quit\"}}");
+        let _ = stdin.flush();
+    }
+    if let Some(mut child) = HOST_CHILD.lock().unwrap().take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Reap a host that exited on its own, so a crash leaves no zombie behind.
+#[cfg(target_os = "linux")]
+fn reap_overlay_host() {
+    let exited = {
+        let mut child = HOST_CHILD.lock().unwrap();
+        match child.as_mut() {
+            Some(c) => matches!(c.try_wait(), Ok(Some(_))),
+            None => false,
+        }
+    };
+    if exited {
+        *HOST_CHILD.lock().unwrap() = None;
+        *LINUX_OVERLAY.lock().unwrap() = None;
+    }
+}
+
 fn build_overlays(app: &AppHandle) -> tauri::Result<()> {
+    // Wayland: a Tauri toplevel cannot be click-through on Hyprland (input regions on toplevels are ignored by
+    // design), so try the GTK layer-shell host first. It says no on compositors without layer-shell, and after
+    // repeated crashes, so the ordinary Tauri overlay remains the fallback.
+    #[cfg(target_os = "linux")]
+    if linux::wayland() && !HOST_DISABLED.load(Ordering::SeqCst) && spawn_overlay_host(app)? {
+        return Ok(());
+    }
     for (label, w) in app.webview_windows() {
         if is_overlay(&label) {
             w.destroy()?;
@@ -1459,6 +1667,15 @@ fn watch_screens(app: AppHandle) {
         let app2 = app.clone();
         // Monitor queries belong on the main thread (see pump_cursor), and so does making windows.
         let _ = app.run_on_main_thread(move || {
+            // Wayland: while the GTK host owns the overlay, it follows the output by itself. Reap it first, so a
+            // crash falls through to the Tauri overlay instead of leaving no overlay at all.
+            #[cfg(target_os = "linux")]
+            {
+                reap_overlay_host();
+                if LINUX_OVERLAY.lock().unwrap().is_some() {
+                    return;
+                }
+            }
             // Notches only change with the screens, so this 3 s pass keeps the cache that safe_js reads.
             #[cfg(target_os = "macos")]
             if refresh_screen_notches() {
@@ -1954,7 +2171,7 @@ fn main() {
         .manage(TalkChord(Mutex::new(vec!["control".into(), "option".into()])))
         .manage(VoiceModel(Mutex::new(None)))
         .manage(PermGuide(Mutex::new(None)))
-        .invoke_handler(tauri::generate_handler![buddy, ink_wait, set_hot, set_hit_rects, sidecar_send, set_typing, perm_status, perm_request, perm_guide, screen_check, open_settings, onboarding_finish, guide_close, panel_hide, esc_watch, relaunch, focus_guide, guide_aside, drag_window])
+        .invoke_handler(tauri::generate_handler![buddy, ink_wait, set_hot, set_hit_rects, sidecar_send, set_typing, perm_status, perm_request, perm_guide, screen_check, open_settings, onboarding_finish, guide_close, panel_hide, panel_scale, esc_watch, relaunch, focus_guide, guide_aside, drag_window])
         .on_menu_event(|app, e| match e.id.as_ref() {
             "quit" => app.exit(0),
             "restart" => spawn_sidecar(app),
@@ -2015,12 +2232,27 @@ fn main() {
         .run(|_, e| {
             if matches!(e, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
                 sidecar::QUITTING.store(true, Ordering::SeqCst);
+                #[cfg(target_os = "linux")]
+                stop_overlay_host();
             }
         });
 }
 
 #[cfg(test)]
 mod tests {
+    use super::panel_zoom;
+
+    // #215: Windows' text size made the page draw about 1.4 times bigger than the window sized for its screen.
+    #[test]
+    fn panel_grows_with_the_page_scale() {
+        assert_eq!(panel_zoom(1.25, 1.25), 1.0);
+        assert!((panel_zoom(2.1, 1.5) - 1.4).abs() < 1e-9);
+        assert_eq!(panel_zoom(1.0, 1.25), 1.0, "never smaller than its screen's size");
+        assert_eq!(panel_zoom(9.0, 1.0), 3.0);
+        assert_eq!(panel_zoom(f64::NAN, 1.0), 1.0);
+        assert_eq!(panel_zoom(2.0, 0.0), 1.0);
+    }
+
     use super::*;
 
     #[test]
